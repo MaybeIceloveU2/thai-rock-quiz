@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { audio } from './lib/audio';
+import { setLang, useLang } from './lib/i18n';
 
 export const ANSWER_COLORS = ['var(--a0)', 'var(--a1)', 'var(--a2)', 'var(--a3)'];
 
@@ -107,5 +108,26 @@ export function TimerRing({ remaining, total }: { remaining: number; total: numb
       </svg>
       <span>{Math.ceil(remaining)}</span>
     </div>
+  );
+}
+
+/** TH / EN switch. Each device keeps its own choice. */
+export function LangToggle() {
+  const [lang] = useLang();
+  return (
+    <div className="lang" role="group" aria-label="Language">
+      <button className={lang === 'th' ? 'on' : ''} aria-pressed={lang === 'th'} onClick={() => setLang('th')}>ไทย</button>
+      <button className={lang === 'en' ? 'on' : ''} aria-pressed={lang === 'en'} onClick={() => setLang('en')}>EN</button>
+    </div>
+  );
+}
+
+/** Primary button that shows a draining bar while the game is about to advance on its own. */
+export function AutoButton({ ms, label, onClick }: { ms: number | null; label: string; onClick: () => void }) {
+  return (
+    <button className={`cta ${ms ? 'auto' : ''}`} onClick={onClick}
+      style={ms ? ({ '--auto': `${ms}ms` } as React.CSSProperties) : undefined}>
+      {label}
+    </button>
   );
 }

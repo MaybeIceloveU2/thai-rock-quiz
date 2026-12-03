@@ -1,11 +1,11 @@
 # ทายเพลง Encore 🎸
 
-A party music quiz for friends: guess Thai rock & pop songs from Bodyslam, Big Ass, Silly Fools, Potato, Clash, Labanoon, Cocktail, Getsunova and Paradox.
+A party music quiz for friends, in Thai or English. Guess Thai rock & pop (Bodyslam, Big Ass, Silly Fools, Tattoo Colour, The Parkinson and more) and international hits (Queen, Coldplay, Taylor Swift, Linkin Park and more), or mix them.
 
 ## How to play
 1. Open the site on a big screen (laptop/TV) and click **สร้างห้อง**. Pick bands, number of songs and time per question.
 2. Friends open the site on their phones and type the 6-digit PIN, or scan the QR code.
-3. Press **เริ่มเกม**. Each song plays on the big screen, and everyone answers on their phone. Faster correct answers score more, and answering several in a row adds a streak bonus.
+3. Press **Start**. Each song plays on the big screen and, if you choose, on every phone too. Everyone answers on their phone. The game moves on by itself, or the host can click through. Faster correct answers score more, and answering several in a row adds a streak bonus.
 4. Space or Enter on the host screen moves to the next step.
 
 ## How it works

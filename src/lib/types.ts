@@ -3,6 +3,7 @@ export type Track = {
   title: string;
   band: string;
   bandId: string;
+  group: 'th' | 'intl';
   preview: string;
   art: string;
   album: string;
@@ -23,6 +24,10 @@ export type Settings = {
   rounds: number;
   seconds: number;
   mix: boolean;
+  /** where the music plays */
+  sound: 'all' | 'host';
+  /** advance reveal → standings → next song without clicks */
+  auto: boolean;
 };
 
 export type Standing = { name: string; score: number; rank: number; delta?: number };
@@ -30,7 +35,7 @@ export type Standing = { name: string; score: number; rank: number; delta?: numb
 /** Everything a phone needs to draw its screen. The host sends a fresh copy on every change. */
 export type PlayerView =
   | { phase: 'lobby'; name: string; players: number }
-  | { phase: 'get-ready'; name: string; q: number; total: number; mode: QMode }
+  | { phase: 'get-ready'; name: string; q: number; total: number; mode: QMode; audio: string | null }
   | {
       phase: 'question';
       name: string;
@@ -41,6 +46,7 @@ export type PlayerView =
       duration: number;
       key: string;
       picked: number | null;
+      audio: string | null;
     }
   | {
       phase: 'reveal';
@@ -55,6 +61,8 @@ export type PlayerView =
       streak: number;
       answer: string;
       band: string;
+      mode: QMode;
+      audio: string | null;
     }
   | { phase: 'leaderboard'; name: string; score: number; rank: number; players: number; ahead: string | null; gap: number }
   | { phase: 'final'; name: string; score: number; rank: number; players: number; podium: Standing[] };
@@ -65,4 +73,4 @@ export type ToHost =
 
 export type ToPlayer =
   | { t: 'view'; view: PlayerView }
-  | { t: 'error'; message: string };
+  | { t: 'error'; code: 'name-taken' | 'no-name'; name?: string };

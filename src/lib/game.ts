@@ -12,11 +12,16 @@ export function shuffle<T>(arr: T[]): T[] {
 export function buildQuestions(tracks: Track[], s: Settings): Question[] {
   const picks = shuffle(tracks).slice(0, s.rounds);
   const bandNames = [...new Set(tracks.map((t) => t.band))];
+  const groupOf = new Map(tracks.map((t) => [t.band, t.group]));
 
   return picks.map((track) => {
     const asBand = s.mix && bandNames.length >= 3 && Math.random() < 0.3;
     if (asBand) {
-      const others = shuffle(bandNames.filter((b) => b !== track.band)).slice(0, 3);
+      // prefer artists from the same scene (Thai vs international) so it isn't a giveaway
+      const pool = bandNames.filter((b) => b !== track.band);
+      const same = shuffle(pool.filter((b) => groupOf.get(b) === track.group));
+      const other = shuffle(pool.filter((b) => groupOf.get(b) !== track.group));
+      const others = [...same, ...other].slice(0, 3);
       const options = shuffle([track.band, ...others]);
       return { track, mode: 'band', options, correct: options.indexOf(track.band) };
     }

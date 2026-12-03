@@ -12,22 +12,23 @@ type LookupResult = {
 /** Fetch fresh preview URLs + artwork for every song of the chosen bands. */
 export async function loadTracks(bandIds: string[]): Promise<Track[]> {
   const wanted = BANDS.filter((b) => bandIds.includes(b.id)).flatMap((b) =>
-    b.songs.map(([id, title]) => ({ id, title, band: b.name, bandId: b.id })),
+    b.songs.map(([id, title]) => ({ id, title, band: b.name, bandId: b.id, group: b.group })),
   );
-
-  const chunks: (typeof wanted)[] = [];
-  for (let i = 0; i < wanted.length; i += 100) chunks.push(wanted.slice(i, i + 100));
 
   const found = new Map<number, LookupResult>();
-  await Promise.all(
-    chunks.map(async (chunk) => {
-      const ids = chunk.map((s) => s.id).join(',');
-      const res = await fetch(`https://itunes.apple.com/lookup?id=${ids}&country=th&entity=song`);
+  const lookup = async (ids: number[], country: string) => {
+    for (let i = 0; i < ids.length; i += 100) {
+      const res = await fetch(`https://itunes.apple.com/lookup?id=${ids.slice(i, i + 100).join(',')}&country=${country}&entity=song`);
       if (!res.ok) throw new Error(`Apple Music returned ${res.status}`);
       const json = (await res.json()) as { results: LookupResult[] };
-      for (const r of json.results) if (r.trackId) found.set(r.trackId, r);
-    }),
-  );
+      for (const r of json.results) if (r.trackId && r.previewUrl) found.set(r.trackId, r);
+    }
+  };
+
+  // Thai store first; a few international tracks only exist in the US store.
+  await lookup(wanted.map((s) => s.id), 'th');
+  const missing = wanted.filter((s) => !found.has(s.id)).map((s) => s.id);
+  if (missing.length) await lookup(missing, 'us').catch(() => undefined);
 
   return wanted.flatMap((s) => {
     const r = found.get(s.id);

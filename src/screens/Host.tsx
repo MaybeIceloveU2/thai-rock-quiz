@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer, { type DataConnection } from 'peerjs';
 import QRCode from 'qrcode';
 import { motion, AnimatePresence } from 'motion/react';
-import { BANDS, DEFAULT_BANDS } from '../data/songs';
+import { BANDS, DEFAULT_BANDS, type Group } from '../data/songs';
 import { loadTracks } from '../lib/itunes';
 import { buildQuestions, HOST_PREFIX, makePin, scoreFor, shuffle } from '../lib/game';
 import { audio } from '../lib/audio';
+import { useLang, type Dict } from '../lib/i18n';
 import type { PlayerView, Question, Settings, Standing, ToHost, ToPlayer, Track } from '../lib/types';
-import { ANSWER_COLORS, AnswerMark, TimerRing, Turntable, Wordmark } from '../ui';
+import { ANSWER_COLORS, AnswerMark, AutoButton, LangToggle, TimerRing, Turntable, Wordmark } from '../ui';
 
 type Phase = 'lobby' | 'get-ready' | 'question' | 'reveal' | 'leaderboard' | 'final';
 
@@ -31,9 +32,16 @@ type Game = {
   settings: Settings;
   players: Map<string, Player>;
   qStart: number;
+  paused: boolean;
+  /** how long until the game moves on by itself (null = waits for the host) */
+  autoMs: number | null;
 };
 
 const GET_READY_MS = 3200;
+const REVEAL_MS = 7000;
+const BOARD_MS = 5000;
+
+type Css = React.CSSProperties & Record<`--${string}`, string>;
 
 function ranked(players: Iterable<Player>) {
   const list = [...players].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
@@ -45,16 +53,18 @@ function ranked(players: Iterable<Player>) {
 }
 
 export default function Host({ onExit }: { onExit: () => void }) {
+  const [, t] = useLang();
   const [stage, setStage] = useState<'setup' | 'loading' | 'game'>('setup');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<'load' | 'room' | null>(null);
   const [, setTick] = useState(0);
   const [now, setNow] = useState(performance.now());
   const [qr, setQr] = useState('');
   const game = useRef<Game | null>(null);
   const peer = useRef<Peer | null>(null);
   const timers = useRef<number[]>([]);
+  const advanceRef = useRef<() => void>(() => undefined);
 
-  const rerender = () => setTick((t) => t + 1);
+  const rerender = () => setTick((n) => n + 1);
   const joinUrl = (pin: string) => `${location.origin}${location.pathname}?pin=${pin}`;
 
   // ---------- views sent to phones ----------
@@ -65,22 +75,23 @@ export default function Host({ onExit }: { onExit: () => void }) {
     const me = standings.find((s) => s.p === p)!;
     const n = g.players.size;
     const base = { name: p.name };
+    const song = g.settings.sound === 'all' ? q.track.preview : null;
     switch (g.phase) {
       case 'lobby':
         return { phase: 'lobby', ...base, players: n };
       case 'get-ready':
-        return { phase: 'get-ready', ...base, q: g.qi + 1, total: g.questions.length, mode: q.mode };
+        return { phase: 'get-ready', ...base, q: g.qi + 1, total: g.questions.length, mode: q.mode, audio: song };
       case 'question':
         return {
           phase: 'question', ...base, q: g.qi + 1, total: g.questions.length, mode: q.mode,
           options: q.options, duration: g.settings.seconds, key: `${g.pin}-${g.qi}`,
-          picked: p.answers.get(g.qi)?.choice ?? null,
+          picked: p.answers.get(g.qi)?.choice ?? null, audio: song,
         };
       case 'reveal':
         return {
           phase: 'reveal', ...base, q: g.qi + 1, total: g.questions.length, result: p.last.result,
           gained: p.last.gained, score: p.score, rank: me.rank, players: n, streak: p.streak,
-          answer: q.options[q.correct], band: q.track.band,
+          answer: q.options[q.correct], band: q.track.band, mode: q.mode, audio: null,
         };
       case 'leaderboard': {
         const idx = standings.indexOf(me);
@@ -111,10 +122,19 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const clearTimers = () => { timers.current.forEach(clearTimeout); timers.current = []; };
   const later = (fn: () => void, ms: number) => timers.current.push(window.setTimeout(fn, ms));
 
+  /** Schedule the next step if the game runs itself. */
+  const autoNext = (ms: number) => {
+    const g = game.current!;
+    if (!g.settings.auto || g.paused) { g.autoMs = null; return; }
+    g.autoMs = ms;
+    later(() => advanceRef.current(), ms);
+  };
+
   // ---------- game flow ----------
   const reveal = useCallback(() => {
     const g = game.current!;
     if (g.phase !== 'question') return;
+    clearTimers();
     const q = g.questions[g.qi];
     for (const p of g.players.values()) {
       const a = p.answers.get(g.qi);
@@ -129,14 +149,15 @@ export default function Host({ onExit }: { onExit: () => void }) {
       }
     }
     g.phase = 'reveal';
+    autoNext(REVEAL_MS);
     broadcast();
   }, [broadcast]);
 
   const startQuestion = useCallback((qi: number) => {
     const g = game.current!;
     clearTimers();
-    const standings = ranked(g.players.values());
-    standings.forEach((s) => { s.p.prevRank = s.rank; });
+    g.autoMs = null;
+    ranked(g.players.values()).forEach((s) => { s.p.prevRank = s.rank; });
     g.qi = qi;
     g.phase = 'get-ready';
     audio.fadeOut(500);
@@ -153,14 +174,28 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const advance = useCallback(() => {
     const g = game.current;
     if (!g) return;
-    if (g.phase === 'lobby' && g.players.size > 0) startQuestion(0);
+    if (g.phase === 'lobby') { if (g.players.size > 0) startQuestion(0); }
     else if (g.phase === 'question') reveal();
     else if (g.phase === 'reveal') {
-      g.phase = g.qi + 1 >= g.questions.length ? 'final' : 'leaderboard';
-      if (g.phase === 'final') audio.fadeOut(2500); else audio.fadeOut(1200);
+      clearTimers();
+      const last = g.qi + 1 >= g.questions.length;
+      g.phase = last ? 'final' : 'leaderboard';
+      audio.fadeOut(last ? 2500 : 1200);
+      if (last) g.autoMs = null; else autoNext(BOARD_MS);
       broadcast();
     } else if (g.phase === 'leaderboard') startQuestion(g.qi + 1);
   }, [broadcast, reveal, startQuestion]);
+  advanceRef.current = advance;
+
+  const togglePause = () => {
+    const g = game.current!;
+    g.paused = !g.paused;
+    if (g.phase === 'reveal' || g.phase === 'leaderboard') {
+      clearTimers();
+      autoNext(g.phase === 'reveal' ? REVEAL_MS : BOARD_MS);
+    }
+    rerender();
+  };
 
   const playAgain = () => {
     const g = game.current!;
@@ -173,6 +208,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
     g.questions = buildQuestions(g.tracks, g.settings);
     g.phase = 'lobby';
     g.qi = 0;
+    g.autoMs = null;
     broadcast();
   };
 
@@ -180,11 +216,12 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const handle = useCallback((conn: DataConnection, msg: ToHost) => {
     const g = game.current;
     if (!g || !msg || typeof msg !== 'object') return;
+    const tagged = conn as DataConnection & { pid?: string };
     if (msg.t === 'join') {
       const name = String(msg.name || '').trim().slice(0, 16);
-      if (!name) return void conn.send({ t: 'error', message: 'ใส่ชื่อก่อนนะ' } satisfies ToPlayer);
+      if (!name) return void conn.send({ t: 'error', code: 'no-name' } satisfies ToPlayer);
       const clash = [...g.players.values()].find((p) => p.name.toLowerCase() === name.toLowerCase() && p.pid !== msg.pid);
-      if (clash) return void conn.send({ t: 'error', message: `ชื่อ "${name}" มีคนใช้แล้ว ลองชื่ออื่น` } satisfies ToPlayer);
+      if (clash) return void conn.send({ t: 'error', code: 'name-taken', name } satisfies ToPlayer);
       let p = g.players.get(msg.pid);
       if (p) { p.conn = conn; p.name = name; }
       else {
@@ -194,13 +231,12 @@ export default function Host({ onExit }: { onExit: () => void }) {
         };
         g.players.set(msg.pid, p);
       }
-      (conn as DataConnection & { pid?: string }).pid = msg.pid;
+      tagged.pid = msg.pid;
       broadcast();
       return;
     }
     if (msg.t === 'answer') {
-      const pid = (conn as DataConnection & { pid?: string }).pid;
-      const p = pid ? g.players.get(pid) : undefined;
+      const p = tagged.pid ? g.players.get(tagged.pid) : undefined;
       if (!p || g.phase !== 'question' || msg.key !== `${g.pin}-${g.qi}` || p.answers.has(g.qi)) return;
       const q = g.questions[g.qi];
       const choice = Number(msg.choice);
@@ -232,10 +268,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
     pr.on('disconnected', () => { if (!pr.destroyed) pr.reconnect(); });
     pr.on('error', (e) => {
       if (e.type === 'unavailable-id' && attempt < 5) { pr.destroy(); openRoom(attempt + 1); return; }
-      if (!game.current?.pin) {
-        setError('เชื่อมต่อเซิร์ฟเวอร์ห้องไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองใหม่');
-        setStage('setup');
-      }
+      if (!game.current?.pin) { setError('room'); setStage('setup'); }
     });
   }, [handle]);
 
@@ -247,12 +280,12 @@ export default function Host({ onExit }: { onExit: () => void }) {
       const tracks = await loadTracks(settings.bands);
       if (tracks.length < 4) throw new Error('not enough songs');
       game.current = {
-        pin: '', phase: 'lobby', qi: 0, tracks, settings,
+        pin: '', phase: 'lobby', qi: 0, tracks, settings, paused: false, autoMs: null,
         questions: buildQuestions(tracks, settings), players: new Map(), qStart: 0,
       };
       openRoom();
     } catch {
-      setError('โหลดเพลงจาก Apple Music ไม่ได้ ตรวจอินเทอร์เน็ตแล้วลองใหม่');
+      setError('load');
       setStage('setup');
     }
   };
@@ -262,9 +295,9 @@ export default function Host({ onExit }: { onExit: () => void }) {
     const id = window.setInterval(() => {
       const g = game.current;
       if (g?.phase !== 'question') return;
-      const t = performance.now();
-      setNow(t);
-      if (t - g.qStart >= g.settings.seconds * 1000) reveal();
+      const tNow = performance.now();
+      setNow(tNow);
+      if (tNow - g.qStart >= g.settings.seconds * 1000) reveal();
     }, 100);
     return () => clearInterval(id);
   }, [reveal]);
@@ -291,7 +324,8 @@ export default function Host({ onExit }: { onExit: () => void }) {
   }, [stage]);
 
   if (stage !== 'game' || !game.current) {
-    return <Setup loading={stage === 'loading'} error={error} onCreate={create} onExit={onExit} />;
+    return <Setup t={t} loading={stage === 'loading'} error={error === 'load' ? t.loadFail : error === 'room' ? t.roomFail : null}
+      onCreate={create} onExit={onExit} />;
   }
 
   const g = game.current;
@@ -300,20 +334,28 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const online = players.filter((p) => p.conn?.open);
   const answered = players.filter((p) => p.answers.has(g.qi)).length;
   const remaining = g.phase === 'question' ? Math.max(0, g.settings.seconds - (now - g.qStart) / 1000) : g.settings.seconds;
+  const prompt = q.mode === 'band' ? t.promptArtist : t.promptTitle;
+  const autoKey = `${g.phase}-${g.qi}-${g.paused}`;
 
   return (
     <div className={`host phase-${g.phase}`}>
       <header className="host-bar">
         <Wordmark small />
         {g.phase !== 'lobby' && g.phase !== 'final' && (
-          <div className="progress" aria-label={`เพลงที่ ${g.qi + 1} จาก ${g.questions.length}`}>
+          <div className="progress" aria-label={t.songOf(g.qi + 1, g.questions.length)}>
             {g.questions.map((_, i) => (
               <span key={i} className={i < g.qi ? 'done' : i === g.qi ? 'now' : ''} />
             ))}
           </div>
         )}
-        <div className="bar-pin">
-          PIN <b>{g.pin}</b>
+        <div className="bar-right">
+          {g.settings.auto && g.phase !== 'lobby' && g.phase !== 'final' && (
+            <button className="ghost pause" onClick={togglePause} aria-pressed={g.paused}>
+              {g.paused ? `▶ ${t.resume}` : `❚❚ ${t.pause}`}
+            </button>
+          )}
+          <LangToggle />
+          <div className="bar-pin">PIN <b>{g.pin}</b></div>
         </div>
       </header>
 
@@ -327,36 +369,40 @@ export default function Host({ onExit }: { onExit: () => void }) {
           transition={{ duration: 0.35, ease: [0.2, 0.8, 0.2, 1] }}
         >
           {g.phase === 'lobby' && (
-            <Lobby pin={g.pin} qr={qr} url={joinUrl(g.pin)} players={players} settings={g.settings}
+            <Lobby t={t} pin={g.pin} qr={qr} url={joinUrl(g.pin)} players={players} settings={g.settings}
               tracks={g.tracks.length} onStart={advance} />
           )}
 
           {g.phase === 'get-ready' && (
             <div className="get-ready">
-              <p className="gr-count">เพลงที่ {g.qi + 1} จาก {g.questions.length}</p>
-              <h2 className="gr-title">{q.mode === 'band' ? 'วงไหนเล่น?' : 'เพลงนี้ชื่ออะไร?'}</h2>
+              <p className="gr-count">{t.songOf(g.qi + 1, g.questions.length)}</p>
+              <h2 className="gr-title">{prompt}</h2>
               <div className="gr-bar"><span /></div>
             </div>
           )}
 
           {(g.phase === 'question' || g.phase === 'reveal') && (
             <QuestionStage
+              t={t}
               q={q}
+              prompt={prompt}
               revealed={g.phase === 'reveal'}
               remaining={remaining}
               total={g.settings.seconds}
               answered={answered}
               online={online.length}
               counts={q.options.map((_, i) => players.filter((p) => p.answers.get(g.qi)?.choice === i).length)}
-              onNext={advance}
+              next={<AutoButton key={autoKey} ms={g.autoMs} label={t.seeRanks} onClick={advance} />}
             />
           )}
 
           {g.phase === 'leaderboard' && (
-            <Leaderboard players={players} onNext={advance} last={g.qi + 1 >= g.questions.length} />
+            <Leaderboard t={t} players={players}
+              next={<AutoButton key={autoKey} ms={g.autoMs}
+                label={g.qi + 1 >= g.questions.length ? t.seeFinal : t.nextSong} onClick={advance} />} />
           )}
 
-          {g.phase === 'final' && <Final players={players} onAgain={playAgain} onExit={onExit} />}
+          {g.phase === 'final' && <Final t={t} players={players} onAgain={playAgain} onExit={onExit} />}
         </motion.main>
       </AnimatePresence>
     </div>
@@ -365,59 +411,86 @@ export default function Host({ onExit }: { onExit: () => void }) {
 
 // ======================================================================
 
-function Setup({ loading, error, onCreate, onExit }: {
-  loading: boolean; error: string | null; onCreate: (s: Settings) => void; onExit: () => void;
+function Setup({ t, loading, error, onCreate, onExit }: {
+  t: Dict; loading: boolean; error: string | null; onCreate: (s: Settings) => void; onExit: () => void;
 }) {
   const [bands, setBands] = useState<string[]>(DEFAULT_BANDS);
   const [rounds, setRounds] = useState(10);
   const [seconds, setSeconds] = useState(20);
   const [mix, setMix] = useState(true);
+  const [sound, setSound] = useState<'all' | 'host'>('all');
+  const [auto, setAuto] = useState(true);
   const toggle = (id: string) => setBands((b) => (b.includes(id) ? b.filter((x) => x !== id) : [...b, id]));
   const songCount = BANDS.filter((b) => bands.includes(b.id)).reduce((n, b) => n + b.songs.length, 0);
+  const groupIds = (gr: Group) => BANDS.filter((b) => b.group === gr).map((b) => b.id);
+  const setGroup = (gr: Group, on: boolean) =>
+    setBands((b) => (on ? [...new Set([...b, ...groupIds(gr)])] : b.filter((id) => !groupIds(gr).includes(id))));
 
   return (
     <div className="setup">
       <header className="setup-head">
-        <button className="ghost" onClick={onExit}>กลับ</button>
+        <button className="ghost" onClick={onExit}>{t.back}</button>
         <Wordmark small />
-        <span />
+        <LangToggle />
       </header>
       <div className="setup-body">
-        <h1 className="setup-title">จัดเซ็ตลิสต์</h1>
-        <p className="setup-lede">เลือกวงที่จะเอามาทาย เปิดหน้านี้บนจอใหญ่หรือทีวี แล้วให้เพื่อน ๆ เข้าร่วมจากมือถือ</p>
+        <h1 className="setup-title">{t.setupTitle}</h1>
+        <p className="setup-lede">{t.setupLede}</p>
+        <p className="setup-count">{t.bandsSummary(bands.length, songCount)}</p>
 
-        <section className="field">
-          <h2>วง <small>{bands.length} วง · {songCount} เพลง</small></h2>
-          <div className="band-grid">
-            {BANDS.map((b) => {
-              const on = bands.includes(b.id);
-              return (
-                <button key={b.id} className={`band ${on ? 'on' : ''}`} style={{ '--tint': b.tint } as React.CSSProperties}
-                  aria-pressed={on} onClick={() => toggle(b.id)}>
-                  <span className="band-name">{b.name}</span>
-                  <span className="band-meta">{b.songs.length} เพลง</span>
-                  <span className="band-check" aria-hidden>{on ? '✓' : '+'}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        {(['th', 'intl'] as Group[]).map((gr) => (
+          <section className="field" key={gr}>
+            <div className="field-head">
+              <h2>{gr === 'th' ? t.thaiArtists : t.intlArtists}</h2>
+              <button className="ghost small" onClick={() => setGroup(gr, true)}>{t.selectAll}</button>
+              <button className="ghost small" onClick={() => setGroup(gr, false)}>{t.clear}</button>
+            </div>
+            <div className="band-grid">
+              {BANDS.filter((b) => b.group === gr).map((b) => {
+                const on = bands.includes(b.id);
+                return (
+                  <button key={b.id} className={`band ${on ? 'on' : ''}`} style={{ '--tint': b.tint } as Css}
+                    aria-pressed={on} onClick={() => toggle(b.id)}>
+                    <span className="band-name">{b.name}</span>
+                    <span className="band-meta">{t.songs(b.songs.length)}</span>
+                    <span className="band-check" aria-hidden>{on ? '✓' : '+'}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
 
         <div className="field-row">
           <section className="field">
-            <h2>จำนวนเพลง</h2>
+            <h2>{t.rounds}</h2>
             <Segmented value={rounds} options={[5, 10, 15, 20]} onChange={setRounds} />
           </section>
           <section className="field">
-            <h2>เวลาต่อข้อ</h2>
-            <Segmented value={seconds} options={[10, 15, 20, 30]} onChange={setSeconds} suffix=" วิ" />
+            <h2>{t.timePer}</h2>
+            <Segmented value={seconds} options={[10, 15, 20, 30]} onChange={setSeconds} suffix={t.sec} />
           </section>
           <section className="field">
-            <h2>คำถาม</h2>
+            <h2>{t.questions}</h2>
             <div className="segmented">
-              <button className={!mix ? 'on' : ''} onClick={() => setMix(false)}>ชื่อเพลงล้วน</button>
+              <button className={!mix ? 'on' : ''} onClick={() => setMix(false)}>{t.titlesOnly}</button>
               <button className={mix ? 'on' : ''} onClick={() => setMix(true)} disabled={bands.length < 3}
-                title={bands.length < 3 ? 'เลือกอย่างน้อย 3 วง' : undefined}>ผสมทายวง</button>
+                title={bands.length < 3 ? t.needThree : undefined}>{t.mixArtist}</button>
+            </div>
+          </section>
+          <section className="field">
+            <h2>{t.soundOn}</h2>
+            <div className="segmented">
+              <button className={sound === 'all' ? 'on' : ''} onClick={() => setSound('all')}>{t.soundAll}</button>
+              <button className={sound === 'host' ? 'on' : ''} onClick={() => setSound('host')}>{t.soundHost}</button>
+            </div>
+            <p className="field-hint">{t.soundHint}</p>
+          </section>
+          <section className="field">
+            <h2>{t.pace}</h2>
+            <div className="segmented">
+              <button className={auto ? 'on' : ''} onClick={() => setAuto(true)}>{t.paceAuto}</button>
+              <button className={!auto ? 'on' : ''} onClick={() => setAuto(false)}>{t.paceManual}</button>
             </div>
           </section>
         </div>
@@ -425,8 +498,8 @@ function Setup({ loading, error, onCreate, onExit }: {
         {error && <p className="error" role="alert">{error}</p>}
 
         <button className="cta" disabled={bands.length === 0 || loading}
-          onClick={() => onCreate({ bands, rounds, seconds, mix: mix && bands.length >= 3 })}>
-          {loading ? 'กำลังโหลดเพลง…' : 'เปิดห้อง'}
+          onClick={() => onCreate({ bands, rounds, seconds, mix: mix && bands.length >= 3, sound, auto })}>
+          {loading ? t.loadingSongs : t.openRoom}
         </button>
       </div>
     </div>
@@ -445,32 +518,34 @@ function Segmented({ value, options, onChange, suffix = '' }: {
   );
 }
 
-function Lobby({ pin, qr, url, players, settings, tracks, onStart }: {
-  pin: string; qr: string; url: string; players: Player[]; settings: Settings; tracks: number; onStart: () => void;
+function Lobby({ t, pin, qr, url, players, settings, tracks, onStart }: {
+  t: Dict; pin: string; qr: string; url: string; players: Player[]; settings: Settings; tracks: number; onStart: () => void;
 }) {
   const host = url.replace(/^https?:\/\//, '').replace(/\?.*$/, '').replace(/\/$/, '');
   const names = BANDS.filter((b) => settings.bands.includes(b.id)).map((b) => b.name);
+  const shown = names.slice(0, 4).join(' / ') + (names.length > 4 ? ` ${t.moreBands(names.length - 4)}` : '');
+  const [pre, bold, post] = t.openOnPhone(host);
   return (
     <div className="lobby">
       <section className="ticket">
         <div className="ticket-main">
-          <p className="ticket-how">เปิด <b>{host}</b> บนมือถือ แล้วใส่ PIN</p>
+          <p className="ticket-how">{pre}<b>{bold}</b>{post}</p>
           <p className="ticket-pin" aria-label={`PIN ${pin.split('').join(' ')}`}>
-            {pin.slice(0, 3)}<span> </span>{pin.slice(3)}
+            {pin.slice(0, 3)}<span className="pin-gap" />{pin.slice(3)}
           </p>
-          <p className="ticket-lineup">{names.join(' / ')}</p>
-          <p className="ticket-sub">{settings.rounds} เพลง · ข้อละ {settings.seconds} วินาที · คลัง {tracks} เพลง</p>
+          <p className="ticket-lineup">{shown}</p>
+          <p className="ticket-sub">{t.lobbyMeta(settings.rounds, settings.seconds, tracks)}</p>
         </div>
         <div className="ticket-stub">
-          {qr && <img src={qr} alt="QR สำหรับเข้าร่วม" />}
-          <span>หรือสแกนเลย</span>
+          {qr && <img src={qr} alt="QR" />}
+          <span>{t.orScan}</span>
         </div>
       </section>
 
       <section className="crowd">
         <div className="crowd-head">
-          <h2>{players.length === 0 ? 'รอเพื่อน ๆ เข้าห้อง' : `${players.length} คนอยู่หน้าเวทีแล้ว`}</h2>
-          <button className="cta" disabled={players.length === 0} onClick={onStart}>เริ่มเกม</button>
+          <h2>{players.length === 0 ? t.waiting : t.crowd(players.length)}</h2>
+          <button className="cta" disabled={players.length === 0} onClick={onStart}>{t.start}</button>
         </div>
         <ul className="crowd-list">
           <AnimatePresence>
@@ -488,24 +563,22 @@ function Lobby({ pin, qr, url, players, settings, tracks, onStart }: {
   );
 }
 
-function QuestionStage({ q, revealed, remaining, total, answered, online, counts, onNext }: {
-  q: Question; revealed: boolean; remaining: number; total: number; answered: number; online: number;
-  counts: number[]; onNext: () => void;
+function QuestionStage({ t, q, prompt, revealed, remaining, total, answered, online, counts, next }: {
+  t: Dict; q: Question; prompt: string; revealed: boolean; remaining: number; total: number; answered: number;
+  online: number; counts: number[]; next: React.ReactNode;
 }) {
   const max = Math.max(1, ...counts);
   return (
     <div className="stage">
       <div className="stage-top">
-        <h2 className="prompt">{q.mode === 'band' ? 'วงไหนเล่น?' : 'เพลงนี้ชื่ออะไร?'}</h2>
+        <h2 className="prompt">{prompt}</h2>
         <div className="stage-meta">
           {!revealed ? (
             <>
-              <div className="answered"><b>{answered}</b><span>/{online} ตอบแล้ว</span></div>
+              <div className="answered"><b>{answered}</b><span>/{online} {t.answered}</span></div>
               <TimerRing remaining={remaining} total={total} />
             </>
-          ) : (
-            <button className="cta" onClick={onNext}>ดูอันดับ</button>
-          )}
+          ) : next}
         </div>
       </div>
 
@@ -526,7 +599,7 @@ function QuestionStage({ q, revealed, remaining, total, answered, online, counts
       <div className="tiles">
         {q.options.map((o, i) => (
           <div key={i} className={`tile ${revealed ? (i === q.correct ? 'right' : 'dim') : ''}`}
-            style={{ '--c': ANSWER_COLORS[i] } as React.CSSProperties}>
+            style={{ '--c': ANSWER_COLORS[i] } as Css}>
             <AnswerMark i={i} />
             <span className="tile-text">{o}</span>
             {revealed && (
@@ -542,13 +615,13 @@ function QuestionStage({ q, revealed, remaining, total, answered, online, counts
   );
 }
 
-function Leaderboard({ players, onNext, last }: { players: Player[]; onNext: () => void; last: boolean }) {
+function Leaderboard({ t, players, next }: { t: Dict; players: Player[]; next: React.ReactNode }) {
   const list = ranked(players).slice(0, 6);
   return (
     <div className="board">
       <div className="board-head">
-        <h2>อันดับตอนนี้</h2>
-        <button className="cta" onClick={onNext}>{last ? 'ดูผลสุดท้าย' : 'เพลงต่อไป'}</button>
+        <h2>{t.standings}</h2>
+        {next}
       </div>
       <ol className="board-list">
         {list.map(({ p, rank }, i) => {
@@ -558,7 +631,7 @@ function Leaderboard({ players, onNext, last }: { players: Player[]; onNext: () 
               transition={{ delay: i * 0.06, type: 'spring', stiffness: 260, damping: 26 }}>
               <span className="b-rank">{rank}</span>
               <span className="b-name">{p.name}</span>
-              {p.streak >= 2 && <span className="b-streak" title="ตอบถูกติดกัน">ติด {p.streak}</span>}
+              {p.streak >= 2 && <span className="b-streak">{t.streakTag(p.streak)}</span>}
               {moved > 0 && <span className="b-move up">▲ {moved}</span>}
               <span className="b-gain">{p.last.gained > 0 ? `+${p.last.gained}` : ''}</span>
               <span className="b-score">{p.score.toLocaleString()}</span>
@@ -570,7 +643,7 @@ function Leaderboard({ players, onNext, last }: { players: Player[]; onNext: () 
   );
 }
 
-function Final({ players, onAgain, onExit }: { players: Player[]; onAgain: () => void; onExit: () => void }) {
+function Final({ t, players, onAgain, onExit }: { t: Dict; players: Player[]; onAgain: () => void; onExit: () => void }) {
   const list = ranked(players);
   const podium: (Standing | null)[] = [1, 0, 2].map((i) =>
     list[i] ? { name: list[i].p.name, score: list[i].p.score, rank: list[i].rank } : null,
@@ -583,7 +656,7 @@ function Final({ players, onAgain, onExit }: { players: Player[]; onAgain: () =>
           <i key={i} style={{ left: `${(i * 97) % 100}%`, animationDelay: `${(i % 12) * 0.18}s`, background: ANSWER_COLORS[i % 4] }} />
         ))}
       </div>
-      <h2 className="final-title">จบโชว์!</h2>
+      <h2 className="final-title">{t.showOver}</h2>
       <div className="podium">
         {podium.map((s, i) =>
           s ? (
@@ -604,8 +677,8 @@ function Final({ players, onAgain, onExit }: { players: Player[]; onAgain: () =>
         </ol>
       )}
       <div className="final-actions">
-        <button className="cta" onClick={onAgain}>เล่นอีกรอบ (อังกอร์!)</button>
-        <button className="ghost" onClick={onExit}>ตั้งค่าใหม่</button>
+        <button className="cta" onClick={onAgain}>{t.encore}</button>
+        <button className="ghost" onClick={onExit}>{t.newSetup}</button>
       </div>
     </div>
   );
