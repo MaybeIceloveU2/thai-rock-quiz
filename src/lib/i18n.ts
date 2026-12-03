@@ -59,7 +59,11 @@ const th = {
   encore: 'เล่นอีกรอบ',
   newSetup: 'ตั้งค่าใหม่',
   pause: 'หยุดชั่วคราว',
-  resume: 'เดินต่อ',
+  resume: 'เล่นต่อ',
+  paused: 'หยุดเกมชั่วคราว',
+  pausedSub: 'เจ้าภาพกดหยุดไว้ เดี๋ยวมาต่อกัน',
+  endGame: 'จบเกม',
+  endConfirm: 'จบเกมตอนนี้เลยไหม? จะไปหน้าสรุปผลด้วยคะแนนปัจจุบัน',
 
   pinLabel: 'PIN ห้อง',
   nameLabel: 'ชื่อเล่น',
@@ -157,6 +161,10 @@ const en: typeof th = {
   newSetup: 'New setup',
   pause: 'Pause',
   resume: 'Resume',
+  paused: 'Game paused',
+  pausedSub: 'The host paused the game. Hang tight.',
+  endGame: 'End game',
+  endConfirm: 'End the game now? Everyone goes straight to the results with their current scores.',
 
   pinLabel: 'Room PIN',
   nameLabel: 'Nickname',

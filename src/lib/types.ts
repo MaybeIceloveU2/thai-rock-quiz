@@ -72,5 +72,5 @@ export type ToHost =
   | { t: 'answer'; key: string; choice: number };
 
 export type ToPlayer =
-  | { t: 'view'; view: PlayerView }
+  | { t: 'view'; view: PlayerView; paused?: boolean }
   | { t: 'error'; code: 'name-taken' | 'no-name'; name?: string };

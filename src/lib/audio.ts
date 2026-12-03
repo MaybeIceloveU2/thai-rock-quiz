@@ -61,6 +61,18 @@ class AudioEngine {
     }, 30);
   }
 
+  pause() {
+    window.clearInterval(this.fadeTimer);
+    this.el.pause();
+  }
+
+  resume() {
+    if (!this.el.src) return;
+    if (this.gain) this.gain.gain.value = 1;
+    void this.ctx?.resume();
+    void this.el.play().catch(() => undefined);
+  }
+
   stop() {
     window.clearInterval(this.fadeTimer);
     this.el.pause();

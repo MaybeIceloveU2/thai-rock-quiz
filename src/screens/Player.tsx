@@ -55,6 +55,7 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
   const [muted, setMuted] = useState(false);
   const [needTap, setNeedTap] = useState(false);
   const [hasSound, setHasSound] = useState(false);
+  const [paused, setPaused] = useState(false);
   const peer = useRef<Peer | null>(null);
   const conn = useRef<DataConnection | null>(null);
   const pid = useRef(playerId());
@@ -85,7 +86,7 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
           setError(msg.code === 'name-taken' ? tRef.current.nameTaken(msg.name ?? theName) : tRef.current.needName);
           setStatus('form'); wanted.current = false; pr.destroy(); return;
         }
-        if (msg.t === 'view') { joined = true; setView(msg.view); setStatus('in'); }
+        if (msg.t === 'view') { joined = true; setView(msg.view); setPaused(!!msg.paused); setStatus('in'); }
       });
       c.on('close', () => lost(thePin, theName));
     });
@@ -133,6 +134,19 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
 
   useEffect(() => { if (phoneAudio) phoneAudio.muted = muted; }, [muted]);
 
+  // host pause freezes the phone's music too
+  const wasPlaying = useRef(false);
+  useEffect(() => {
+    if (!phoneAudio) return;
+    if (paused) {
+      wasPlaying.current = !phoneAudio.paused;
+      phoneAudio.pause();
+    } else if (wasPlaying.current) {
+      wasPlaying.current = false;
+      phoneAudio.play().catch(() => setNeedTap(true));
+    }
+  }, [paused]);
+
   const tapForSound = () => {
     phoneAudio.play().then(() => setNeedTap(false)).catch(() => undefined);
   };
@@ -151,7 +165,7 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
   };
 
   const answer = (choice: number) => {
-    if (view?.phase !== 'question' || view.picked !== null) return;
+    if (paused || view?.phase !== 'question' || view.picked !== null) return;
     navigator.vibrate?.(20);
     setView({ ...view, picked: choice });
     conn.current?.send({ t: 'answer', key: view.key, choice } satisfies ToHost);
@@ -186,7 +200,7 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
   }
 
   return (
-    <div className={`phone phase-${view.phase}`}>
+    <div className={`phone phase-${view.phase} ${paused ? 'is-paused' : ''}`}>
       <header className="phone-bar">
         <span className="pb-name">{view.name}</span>
         {'q' in view && <span className="pb-q">{t.songShort(view.q, view.total)}</span>}
@@ -199,6 +213,12 @@ export default function Player({ initialPin, onExit }: { initialPin: string; onE
         {'score' in view && <span className="pb-score">{view.score.toLocaleString()}</span>}
       </header>
       {status === 'lost' && <div className="reconnect">{t.reconnecting}</div>}
+      {paused && (
+        <div className="pause-veil" role="status">
+          <p className="pv-title">{t.paused}</p>
+          <p className="pv-sub">{t.pausedSub}</p>
+        </div>
+      )}
       {needTap && !muted && (
         <button className="tap-sound" onClick={tapForSound}>
           <SpeakerIcon muted={false} /> {t.tapSound}

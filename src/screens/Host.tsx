@@ -33,6 +33,7 @@ type Game = {
   players: Map<string, Player>;
   qStart: number;
   paused: boolean;
+  pausedAt: number;
   /** how long until the game moves on by itself (null = waits for the host) */
   autoMs: number | null;
 };
@@ -115,7 +116,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const broadcast = useCallback(() => {
     const g = game.current;
     if (!g) return;
-    for (const p of g.players.values()) send(p, { t: 'view', view: viewFor(p) });
+    for (const p of g.players.values()) send(p, { t: 'view', view: viewFor(p), paused: g.paused });
     rerender();
   }, [viewFor]);
 
@@ -159,6 +160,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
     g.autoMs = null;
     ranked(g.players.values()).forEach((s) => { s.p.prevRank = s.rank; });
     g.qi = qi;
+    g.paused = false;
     g.phase = 'get-ready';
     audio.fadeOut(500);
     later(() => audio.load(g.questions[qi].track.preview), 550);
@@ -174,6 +176,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const advance = useCallback(() => {
     const g = game.current;
     if (!g) return;
+    if (g.paused) { g.paused = false; if (g.phase === 'question') g.qStart += performance.now() - g.pausedAt; }
     if (g.phase === 'lobby') { if (g.players.size > 0) startQuestion(0); }
     else if (g.phase === 'question') reveal();
     else if (g.phase === 'reveal') {
@@ -187,14 +190,42 @@ export default function Host({ onExit }: { onExit: () => void }) {
   }, [broadcast, reveal, startQuestion]);
   advanceRef.current = advance;
 
+  /** Freezes everything: the clock, the music, auto-advance, and answers on phones. */
   const togglePause = () => {
     const g = game.current!;
+    if (g.phase === 'lobby' || g.phase === 'final') return;
     g.paused = !g.paused;
-    if (g.phase === 'reveal' || g.phase === 'leaderboard') {
+    if (g.paused) {
+      g.pausedAt = performance.now();
       clearTimers();
-      autoNext(g.phase === 'reveal' ? REVEAL_MS : BOARD_MS);
+      g.autoMs = null;
+      audio.pause();
+    } else {
+      const away = performance.now() - g.pausedAt;
+      if (g.phase === 'get-ready') return startQuestion(g.qi); // restart the short countdown
+      if (g.phase === 'question') {
+        g.qStart += away;
+        audio.resume();
+        const online = [...g.players.values()].filter((x) => x.conn?.open);
+        if (online.length && online.every((x) => x.answers.has(g.qi))) later(reveal, 600);
+      }
+      if (g.phase === 'reveal') { audio.resume(); autoNext(REVEAL_MS); }
+      if (g.phase === 'leaderboard') autoNext(BOARD_MS);
     }
-    rerender();
+    broadcast();
+  };
+
+  /** Skip the remaining songs and go straight to the podium with current scores. */
+  const endGame = () => {
+    const g = game.current!;
+    if (g.phase === 'lobby' || g.phase === 'final') return;
+    if (!window.confirm(t.endConfirm)) return;
+    clearTimers();
+    g.paused = false;
+    g.autoMs = null;
+    g.phase = 'final';
+    audio.fadeOut(1500);
+    broadcast();
   };
 
   const playAgain = () => {
@@ -237,14 +268,14 @@ export default function Host({ onExit }: { onExit: () => void }) {
     }
     if (msg.t === 'answer') {
       const p = tagged.pid ? g.players.get(tagged.pid) : undefined;
-      if (!p || g.phase !== 'question' || msg.key !== `${g.pin}-${g.qi}` || p.answers.has(g.qi)) return;
+      if (!p || g.phase !== 'question' || g.paused || msg.key !== `${g.pin}-${g.qi}` || p.answers.has(g.qi)) return;
       const q = g.questions[g.qi];
       const choice = Number(msg.choice);
       if (!(choice >= 0 && choice < q.options.length)) return;
       const ms = performance.now() - g.qStart;
       const points = choice === q.correct ? scoreFor(ms, g.settings.seconds * 1000, p.streak + 1) : 0;
       p.answers.set(g.qi, { choice, ms, points });
-      send(p, { t: 'view', view: viewFor(p) });
+      send(p, { t: 'view', view: viewFor(p), paused: g.paused });
       const online = [...g.players.values()].filter((x) => x.conn?.open);
       if (online.every((x) => x.answers.has(g.qi))) later(reveal, 600);
       rerender();
@@ -280,7 +311,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
       const tracks = await loadTracks(settings.bands);
       if (tracks.length < 4) throw new Error('not enough songs');
       game.current = {
-        pin: '', phase: 'lobby', qi: 0, tracks, settings, paused: false, autoMs: null,
+        pin: '', phase: 'lobby', qi: 0, tracks, settings, paused: false, pausedAt: 0, autoMs: null,
         questions: buildQuestions(tracks, settings), players: new Map(), qStart: 0,
       };
       openRoom();
@@ -294,7 +325,7 @@ export default function Host({ onExit }: { onExit: () => void }) {
   useEffect(() => {
     const id = window.setInterval(() => {
       const g = game.current;
-      if (g?.phase !== 'question') return;
+      if (g?.phase !== 'question' || g.paused) return;
       const tNow = performance.now();
       setNow(tNow);
       if (tNow - g.qStart >= g.settings.seconds * 1000) reveal();
@@ -333,12 +364,12 @@ export default function Host({ onExit }: { onExit: () => void }) {
   const players = [...g.players.values()];
   const online = players.filter((p) => p.conn?.open);
   const answered = players.filter((p) => p.answers.has(g.qi)).length;
-  const remaining = g.phase === 'question' ? Math.max(0, g.settings.seconds - (now - g.qStart) / 1000) : g.settings.seconds;
+  const remaining = g.phase === 'question' ? Math.max(0, g.settings.seconds - ((g.paused ? g.pausedAt : now) - g.qStart) / 1000) : g.settings.seconds;
   const prompt = q.mode === 'band' ? t.promptArtist : t.promptTitle;
   const autoKey = `${g.phase}-${g.qi}-${g.paused}`;
 
   return (
-    <div className={`host phase-${g.phase}`}>
+    <div className={`host phase-${g.phase} ${g.paused ? 'is-paused' : ''}`}>
       <header className="host-bar">
         <Wordmark small />
         {g.phase !== 'lobby' && g.phase !== 'final' && (
@@ -349,15 +380,25 @@ export default function Host({ onExit }: { onExit: () => void }) {
           </div>
         )}
         <div className="bar-right">
-          {g.settings.auto && g.phase !== 'lobby' && g.phase !== 'final' && (
-            <button className="ghost pause" onClick={togglePause} aria-pressed={g.paused}>
-              {g.paused ? `▶ ${t.resume}` : `❚❚ ${t.pause}`}
-            </button>
+          {g.phase !== 'lobby' && g.phase !== 'final' && (
+            <>
+              <button className="ghost pause" onClick={togglePause} aria-pressed={g.paused}>
+                {g.paused ? `▶ ${t.resume}` : `❚❚ ${t.pause}`}
+              </button>
+              <button className="ghost end" onClick={endGame}>■ {t.endGame}</button>
+            </>
           )}
           <LangToggle />
           <div className="bar-pin">PIN <b>{g.pin}</b></div>
         </div>
       </header>
+
+      {g.paused && (
+        <div className="pause-veil" role="status">
+          <p className="pv-title">{t.paused}</p>
+          <button className="cta" onClick={togglePause}>▶ {t.resume}</button>
+        </div>
+      )}
 
       <AnimatePresence mode="wait">
         <motion.main
